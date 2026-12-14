@@ -22,8 +22,8 @@ const char* serverNamePres = "http://192.168.4.1/pressure";
 
 // Button pins -- change these to the GPIOs you actually used.
 // Avoid GPIO2, GPIO8 and GPIO9: they are boot strapping pins on the C3.
-#define BTN_UP_PIN   3   // D1 (top button)
-#define BTN_DOWN_PIN 4   // D2 (bottom button)
+#define BTN_UP_PIN   4   // D1 (top button)
+#define BTN_DOWN_PIN 5   // D2 (bottom button)
 
 // OLED display dimensions
 #define SCREEN_WIDTH 128
