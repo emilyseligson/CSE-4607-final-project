@@ -1,16 +1,26 @@
-
 #include <Arduino.h>
 
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Wire.h>
+#include <Preferences.h>
 
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
-//#include "game.h"
+// =====================================================================
+//  XIAO ESP32C3 sensor display + "Square Run" game
+//
+//  Button (one):
+//    short press  -> switch screen (BME280 <-> Air quality)
+//    hold 1 s     -> open the game
+//
+//  In the game:
+//    press        -> start / jump / start over
+//    hold 1 s     -> exit (on the start or game-over screen)
+// =====================================================================
 
-// WiFi credentials
+// ---------- WiFi (the sensor ESP32's access point) ----------
 const char* ssid = "ESP32-Access-Point";
 const char* password = "123456789";
 
@@ -25,19 +35,19 @@ const char* serverNameTVOC = "http://192.168.4.1/tvoc";
 #define SDA_PIN 6
 #define SCL_PIN 7
 
-// Button pins
-#define BTN_UP_PIN   4
-#define BTN_DOWN_PIN 5
+// Button pin (GPIO -> button -> GND)
+#define BTN_PIN 5
 
-// OLED display dimensions
+// OLED
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
-
-// OLED settings
 #define OLED_RESET -1
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
-// ---------- Buttons ----------
+
+// =====================================================================
+//  Button
+// =====================================================================
 
 const unsigned long DEBOUNCE_MS   = 30;
 const unsigned long LONG_PRESS_MS = 1000;
@@ -46,12 +56,15 @@ enum ButtonEvent { BTN_NONE, BTN_SHORT, BTN_LONG };
 
 struct Button {
   uint8_t pin;
-  bool stableState;
+  bool stableState;         // debounced state (LOW = pressed)
   bool lastReading;
   unsigned long lastChange;
   unsigned long pressStart;
-  bool longFired;
+  bool longFired;           // long press already reported for this press
+  bool justPressed;         // true for one update, right when pressed
 };
+
+Button btn;
 
 void initButton(Button &b, uint8_t pin) {
   b.pin = pin;
@@ -59,26 +72,33 @@ void initButton(Button &b, uint8_t pin) {
   b.stableState = b.lastReading = digitalRead(pin);
   b.lastChange = millis();
   b.pressStart = millis();
-  b.longFired = (b.stableState == LOW);
+  b.longFired = (b.stableState == LOW);  // ignore a button held at boot
+  b.justPressed = false;
 }
 
+bool isHeld(const Button &b) {
+  return b.stableState == LOW;
+}
+
+// Call often. Returns BTN_SHORT on release after a short press,
+// or BTN_LONG once, as soon as the button has been held LONG_PRESS_MS.
 ButtonEvent updateButton(Button &b) {
   unsigned long now = millis();
   bool reading = digitalRead(b.pin);
+  b.justPressed = false;
 
   if (reading != b.lastReading) {
     b.lastReading = reading;
     b.lastChange = now;
   }
 
-  if (now - b.lastChange >= DEBOUNCE_MS &&
-      reading != b.stableState) {
-
+  if (now - b.lastChange >= DEBOUNCE_MS && reading != b.stableState) {
     b.stableState = reading;
 
     if (reading == LOW) {
       b.pressStart = now;
       b.longFired = false;
+      b.justPressed = true;
     } else if (!b.longFired) {
       return BTN_SHORT;
     }
@@ -86,7 +106,6 @@ ButtonEvent updateButton(Button &b) {
 
   if (b.stableState == LOW && !b.longFired &&
       now - b.pressStart >= LONG_PRESS_MS) {
-
     b.longFired = true;
     return BTN_LONG;
   }
@@ -94,23 +113,24 @@ ButtonEvent updateButton(Button &b) {
   return BTN_NONE;
 }
 
-// Buttons
-Button btnUp;
-Button btnDown;
+void waitForRelease(Button &b) {
+  while (isHeld(b)) {
+    updateButton(b);
+    delay(5);
+  }
+}
 
-// Screens:
-// 0 = Summary
-// 1 = Temperature
-// 2 = Humidity
-// 3 = Pressure
-// 4 = eCO2
-// 5 = TVOC
 
-const int NUM_SCREENS = 6;
+// =====================================================================
+//  Sensor screens
+// =====================================================================
+
+// Screens: 0 = BME280, 1 = Air quality
+const int NUM_SCREENS = 2;
 int currentScreen = 0;
 
-// Sensor readings
-String temperature = "--";
+// Readings, already formatted for the screen
+String temperatureF = "--";
 String humidity = "--";
 String pressure = "--";
 String eco2 = "--";
@@ -121,27 +141,419 @@ unsigned long previousMillis = 0;
 const unsigned long interval = 5000;
 bool fetchNow = true;
 
-// Function declarations
-String httpGETRequest(const char* serverName);
-void drawScreen();
+// Default font is 6 px wide per character at size 1
+int textWidth(const String &text, int size) {
+  return text.length() * 6 * size;
+}
+
+void drawCentered(const String &text, int y, int size) {
+  display.setTextSize(size);
+  int x = (SCREEN_WIDTH - textWidth(text, size)) / 2;
+  if (x < 0) x = 0;
+  display.setCursor(x, y);
+  display.print(text);
+}
+
+void drawPageDots() {
+  int spacing = 8;
+  int startX = (SCREEN_WIDTH - (NUM_SCREENS - 1) * spacing) / 2;
+
+  for (int i = 0; i < NUM_SCREENS; i++) {
+    int x = startX + i * spacing;
+    if (i == currentScreen) display.fillCircle(x, 61, 2, SSD1306_WHITE);
+    else                    display.drawCircle(x, 61, 2, SSD1306_WHITE);
+  }
+}
+
+// One row: small label on the left, big value + small unit on the right
+void drawRow(const String &label, const String &value,
+             const String &unit, int y) {
+  display.setTextSize(1);
+  display.setCursor(0, y + 4);
+  display.print(label);
+
+  int unitW = textWidth(unit, 1);
+  int valueW = textWidth(value, 2);
+
+  display.setTextSize(2);
+  display.setCursor(SCREEN_WIDTH - unitW - 2 - valueW, y);
+  display.print(value);
+
+  display.setTextSize(1);
+  display.setCursor(SCREEN_WIDTH - unitW, y + 4);
+  display.print(unit);
+}
+
+void drawBME280Screen() {
+  drawCentered("Climate", 0, 1);
+  drawRow("Temp",  temperatureF, "F",   11);
+  drawRow("Humid", humidity,     "%",   27);
+  drawRow("Press", pressure,     "hPa", 43);
+}
+
+void drawAirQualityScreen() {
+  drawCentered("Air Quality", 0, 1);
+  drawRow("eCO2", eco2, "ppm", 16);
+  drawRow("TVOC", tvoc, "ppb", 38);
+}
+
+void drawScreen() {
+  display.clearDisplay();
+
+  if (currentScreen == 0) drawBME280Screen();
+  else                    drawAirQualityScreen();
+
+  drawPageDots();
+  display.display();
+}
+
+// Turns "23.456" into "23.5" (or keeps "--" if the reading failed)
+String formatNumber(const String &raw, int decimals) {
+  if (raw == "--") return raw;
+  return String(raw.toFloat(), decimals);
+}
+
+String celsiusToF(const String &raw) {
+  if (raw == "--") return raw;
+  return String(raw.toFloat() * 9.0 / 5.0 + 32.0, 1);
+}
+
+
+// =====================================================================
+//  HTTP (sensor ESP32)
+// =====================================================================
+
+String httpGETRequest(const char* serverName) {
+  WiFiClient client;
+  HTTPClient http;
+
+  http.begin(client, serverName);
+  http.setConnectTimeout(1000);
+  http.setTimeout(1000);
+
+  int httpResponseCode = http.GET();
+  String payload = "--";
+
+  if (httpResponseCode == 200) {
+    payload = http.getString();
+    payload.trim();
+    if (payload.length() == 0) payload = "--";
+  } else {
+    Serial.print("HTTP Error code: ");
+    Serial.println(httpResponseCode);
+  }
+
+  http.end();
+  return payload;
+}
+
+void fetchReadings() {
+  // BME280
+  temperatureF = celsiusToF(httpGETRequest(serverNameTemp));
+  humidity     = formatNumber(httpGETRequest(serverNameHumi), 1);
+  pressure     = formatNumber(httpGETRequest(serverNamePres), 1);
+
+  // CCS811
+  eco2 = formatNumber(httpGETRequest(serverNameCO2), 0);
+  tvoc = formatNumber(httpGETRequest(serverNameTVOC), 0);
+
+  Serial.println("----------------------------");
+  Serial.println("Temperature: " + temperatureF + " F");
+  Serial.println("Humidity:    " + humidity + " %");
+  Serial.println("Pressure:    " + pressure + " hPa");
+  Serial.println("eCO2:        " + eco2 + " ppm");
+  Serial.println("TVOC:        " + tvoc + " ppb");
+}
+
+
+// =====================================================================
+//  Game: Square Run (Chrome-dino style, one button)
+// =====================================================================
+
+// ---------- Tuning ----------
+const int   GROUND_Y      = 56;     // y of the ground line
+const int   PLAYER_X      = 12;
+const int   PLAYER_SIZE   = 12;
+
+const float JUMP_VELOCITY = -4.2f;  // pixels per frame (up is negative)
+const float GRAVITY       = 0.35f;
+
+const float START_SPEED   = 2.0f;   // obstacle speed, pixels per frame
+const float MAX_SPEED     = 5.0f;
+const float SPEED_UP      = 0.0015f;
+
+const unsigned long FRAME_MS = 33;  // ~30 fps
+
+// ---------- State ----------
+struct Obstacle {
+  bool  active;
+  float x;      // left edge
+  int   w, h;
+};
+
+const int MAX_OBSTACLES = 4;
+
+enum GameState { STATE_START, STATE_PLAYING, STATE_GAME_OVER };
+
+GameState gameState;
+float playerY;              // top edge of the player
+float velocityY;
+bool  onGround;
+bool  jumpQueued;
+float gameSpeed;
+float distanceToNext;       // pixels until the next triangle spawns
+unsigned long frameCount;
+unsigned long score;
+unsigned long highScore = 0;
+unsigned long gameOverAt;
+Obstacle obstacles[MAX_OBSTACLES];
+
+// ---------- Drawing ----------
+
+void drawPlayer(int x, int y) {
+  display.drawRect(x, y, PLAYER_SIZE, PLAYER_SIZE, SSD1306_WHITE);
+  display.fillRect(x + 3, y + 3, 2, 2, SSD1306_WHITE);   // left eye
+  display.fillRect(x + 7, y + 3, 2, 2, SSD1306_WHITE);   // right eye
+  display.drawPixel(x + 3, y + 7, SSD1306_WHITE);        // smile
+  display.drawLine(x + 4, y + 8, x + 7, y + 8, SSD1306_WHITE);
+  display.drawPixel(x + 8, y + 7, SSD1306_WHITE);
+}
+
+void drawObstacle(const Obstacle &o) {
+  int x = (int)o.x;
+  display.fillTriangle(x, GROUND_Y - 1, x + o.w - 1, GROUND_Y - 1,
+                       x + o.w / 2, GROUND_Y - o.h, SSD1306_WHITE);
+}
+
+void drawStartScreen() {
+  display.clearDisplay();
+  drawCentered("SQUARE RUN", 4, 2);
+  drawPlayer(58, 26);
+  display.drawLine(0, 38, 127, 38, SSD1306_WHITE);
+  drawCentered("Press: start", 44, 1);
+  drawCentered("Hold: exit", 55, 1);
+  display.display();
+}
+
+void drawGameOverScreen() {
+  display.clearDisplay();
+  drawCentered("GAME OVER", 2, 2);
+  drawCentered("Score: " + String(score), 22, 1);
+  drawCentered("Best:  " + String(highScore), 32, 1);
+  drawCentered("Press: start over", 45, 1);
+  drawCentered("Hold: exit", 55, 1);
+  display.display();
+}
+
+void drawGameFrame() {
+  display.clearDisplay();
+
+  // Ground with scrolling marks
+  display.drawLine(0, GROUND_Y, 127, GROUND_Y, SSD1306_WHITE);
+  int offset = (int)(frameCount * gameSpeed) % 16;
+  for (int x = -offset; x < 128; x += 16) {
+    display.drawPixel(x + 4, GROUND_Y + 3, SSD1306_WHITE);
+    display.drawLine(x + 10, GROUND_Y + 5, x + 12, GROUND_Y + 5, SSD1306_WHITE);
+  }
+
+  for (int i = 0; i < MAX_OBSTACLES; i++) {
+    if (obstacles[i].active) drawObstacle(obstacles[i]);
+  }
+
+  drawPlayer(PLAYER_X, (int)playerY);
+
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%05lu", score);
+  display.setTextSize(1);
+  display.setCursor(128 - 30, 0);
+  display.print(buf);
+
+  display.display();
+}
+
+// ---------- Logic ----------
+
+// Does the player's square touch this triangle? Checks the triangle's
+// height at the overlapping point closest to its tip, so slopes count.
+bool hitsObstacle(const Obstacle &o) {
+  int px1 = PLAYER_X;
+  int px2 = PLAYER_X + PLAYER_SIZE - 1;
+  int py2 = (int)playerY + PLAYER_SIZE - 1;   // player's bottom edge
+
+  int ox1 = (int)o.x;
+  int ox2 = ox1 + o.w - 1;
+
+  int left  = max(px1, ox1);
+  int right = min(px2, ox2);
+  if (left > right) return false;
+
+  float cx = ox1 + (o.w - 1) / 2.0f;
+  float nearest = constrain(cx, (float)left, (float)right);
+  float frac = 1.0f - fabsf(nearest - cx) / ((o.w - 1) / 2.0f);
+  int heightThere = (int)(o.h * frac);
+
+  return py2 >= GROUND_Y - heightThere;
+}
+
+void spawnObstacle() {
+  for (int i = 0; i < MAX_OBSTACLES; i++) {
+    if (!obstacles[i].active) {
+      obstacles[i].active = true;
+      obstacles[i].x = 128;
+      obstacles[i].w = random(6, 12);
+      obstacles[i].h = random(8, 15);
+      return;
+    }
+  }
+}
+
+void resetGame() {
+  playerY = GROUND_Y - PLAYER_SIZE;
+  velocityY = 0;
+  onGround = true;
+  jumpQueued = false;
+  gameSpeed = START_SPEED;
+  distanceToNext = 60;
+  frameCount = 0;
+  score = 0;
+  for (int i = 0; i < MAX_OBSTACLES; i++) obstacles[i].active = false;
+}
+
+void endGame() {
+  gameState = STATE_GAME_OVER;
+  gameOverAt = millis();
+
+  if (score > highScore) {
+    highScore = score;
+    Preferences prefs;                 // save best score to flash
+    prefs.begin("squarerun", false);
+    prefs.putULong("high", highScore);
+    prefs.end();
+  }
+}
+
+void updateGame() {
+  // Jump
+  if (jumpQueued && onGround) {
+    velocityY = JUMP_VELOCITY;
+    onGround = false;
+  }
+  jumpQueued = false;
+
+  // Gravity
+  if (!onGround) {
+    velocityY += GRAVITY;
+    playerY += velocityY;
+    if (playerY >= GROUND_Y - PLAYER_SIZE) {
+      playerY = GROUND_Y - PLAYER_SIZE;
+      velocityY = 0;
+      onGround = true;
+    }
+  }
+
+  // Move triangles, check for hits
+  for (int i = 0; i < MAX_OBSTACLES; i++) {
+    Obstacle &o = obstacles[i];
+    if (!o.active) continue;
+
+    o.x -= gameSpeed;
+    if (o.x + o.w < 0) {
+      o.active = false;
+      continue;
+    }
+
+    if (hitsObstacle(o)) {
+      endGame();
+      return;
+    }
+  }
+
+  // Spawn; gaps grow with speed so jumps stay possible
+  distanceToNext -= gameSpeed;
+  if (distanceToNext <= 0) {
+    spawnObstacle();
+    distanceToNext = random(45, 95) + gameSpeed * 12;
+  }
+
+  frameCount++;
+  gameSpeed = min(MAX_SPEED, gameSpeed + SPEED_UP);
+  score = frameCount / 3;
+}
+
+// Runs until the player exits, then returns to the sensor screens
+void runGame() {
+  Preferences prefs;
+  prefs.begin("squarerun", true);
+  highScore = prefs.getULong("high", 0);
+  prefs.end();
+
+  randomSeed(micros());
+  resetGame();
+  gameState = STATE_START;
+
+  waitForRelease(btn);   // the hold that opened the game
+  drawStartScreen();
+
+  unsigned long lastFrame = millis();
+
+  while (true) {
+    ButtonEvent event = updateButton(btn);
+
+    if (gameState == STATE_START) {
+      if (event == BTN_LONG) break;                   // exit
+      if (event == BTN_SHORT) {
+        resetGame();
+        gameState = STATE_PLAYING;
+      }
+    }
+    else if (gameState == STATE_GAME_OVER) {
+      // Only a hold that started after the crash exits
+      if (event == BTN_LONG && btn.pressStart > gameOverAt) break;
+      // Ignore presses right at the crash so a jump doesn't restart
+      if (event == BTN_SHORT && millis() - gameOverAt > 500) {
+        resetGame();
+        gameState = STATE_PLAYING;
+      }
+    }
+    else {
+      // Button is checked every ~1 ms but the game moves every 33 ms,
+      // so remember a press until the next frame uses it
+      if (btn.justPressed) jumpQueued = true;
+    }
+
+    if (gameState == STATE_PLAYING && millis() - lastFrame >= FRAME_MS) {
+      lastFrame = millis();
+      updateGame();
+      drawGameFrame();
+
+      if (gameState == STATE_GAME_OVER) {
+        delay(400);            // show the crash for a moment
+        drawGameOverScreen();
+      }
+    }
+
+    delay(1);  // lets WiFi run in the background
+  }
+
+  waitForRelease(btn);   // so the sensor screens don't see this hold
+}
+
+
+// =====================================================================
+//  setup / loop
+// =====================================================================
 
 void setup() {
   Serial.begin(115200);
   delay(1000);
 
-  initButton(btnUp, BTN_UP_PIN);
-  initButton(btnDown, BTN_DOWN_PIN);
+  initButton(btn, BTN_PIN);
 
-  // Initialize I2C
   Wire.begin(SDA_PIN, SCL_PIN);
 
-  // Initialize OLED
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println("SSD1306 allocation failed");
-
-    while (1) {
-      delay(1000);
-    }
+    while (1) delay(1000);
   }
 
   display.clearDisplay();
@@ -152,7 +564,6 @@ void setup() {
   display.println("Connecting WiFi...");
   display.display();
 
-  // Connect to WiFi access point
   WiFi.begin(ssid, password);
   Serial.println("Connecting to WiFi");
 
@@ -172,243 +583,28 @@ void setup() {
 }
 
 void loop() {
+  ButtonEvent event = updateButton(btn);
 
-  // ---------- Button navigation ----------
-
-  ButtonEvent upEvent = updateButton(btnUp);
-  ButtonEvent downEvent = updateButton(btnDown);
-
-  if (upEvent == BTN_SHORT) {
-    currentScreen =
-      (currentScreen + NUM_SCREENS - 1) % NUM_SCREENS;
-
+  if (event == BTN_SHORT) {
+    currentScreen = (currentScreen + 1) % NUM_SCREENS;
+    drawScreen();
+  } else if (event == BTN_LONG) {
+    runGame();
+    fetchNow = true;
     drawScreen();
   }
-
-  if (downEvent == BTN_SHORT) {
-    currentScreen =
-      (currentScreen + 1) % NUM_SCREENS;
-
-    drawScreen();
-
-  } else if (downEvent == BTN_LONG) {
-
-    // Reserved for game functionality
-    // runGame(display, BTN_UP_PIN, BTN_DOWN_PIN);
-    // fetchNow = true;
-    // drawScreen();
-  }
-
-  // ---------- Fetch sensor readings ----------
 
   unsigned long currentMillis = millis();
 
   if (fetchNow || currentMillis - previousMillis >= interval) {
-
     previousMillis = currentMillis;
     fetchNow = false;
 
     if (WiFi.status() == WL_CONNECTED) {
-
-      // BME280 readings
-      temperature = httpGETRequest(serverNameTemp);
-      humidity = httpGETRequest(serverNameHumi);
-      pressure = httpGETRequest(serverNamePres);
-
-      // CCS811 readings
-      eco2 = httpGETRequest(serverNameCO2);
-      tvoc = httpGETRequest(serverNameTVOC);
-
-      // Serial debugging
-      Serial.println("----------------------------");
-      Serial.println("Temperature: " + temperature + " C");
-      Serial.println("Humidity:    " + humidity + " %");
-      Serial.println("Pressure:    " + pressure + " hPa");
-      Serial.println("eCO2:        " + eco2 + " ppm");
-      Serial.println("TVOC:        " + tvoc + " ppb");
-
+      fetchReadings();
       drawScreen();
-
     } else {
       Serial.println("WiFi Disconnected");
     }
   }
-}
-
-// ---------- Drawing helpers ----------
-
-// Default font is 6 pixels wide per character
-int textWidth(const String &text, int size) {
-  return text.length() * 6 * size;
-}
-
-// Largest text size that fits the screen width
-int fitSize(const String &text, int maxSize) {
-  for (int s = maxSize; s > 1; s--) {
-    if (textWidth(text, s) <= SCREEN_WIDTH) {
-      return s;
-    }
-  }
-
-  return 1;
-}
-
-// Draw centered text
-void drawCentered(const String &text, int y, int size) {
-
-  display.setTextSize(size);
-
-  int x = (SCREEN_WIDTH - textWidth(text, size)) / 2;
-
-  if (x < 0) {
-    x = 0;
-  }
-
-  display.setCursor(x, y);
-  display.print(text);
-}
-
-// Page indicator dots
-void drawPageDots() {
-
-  int spacing = 8;
-  int startX =
-    (SCREEN_WIDTH - (NUM_SCREENS - 1) * spacing) / 2;
-
-  for (int i = 0; i < NUM_SCREENS; i++) {
-
-    int x = startX + i * spacing;
-
-    if (i == currentScreen) {
-      display.fillCircle(x, 61, 2, SSD1306_WHITE);
-    } else {
-      display.drawCircle(x, 61, 2, SSD1306_WHITE);
-    }
-  }
-}
-
-// Draw a summary row with a right-aligned value
-void drawSummaryRow(const String &label,
-                    const String &value,
-                    const String &unit,
-                    int y) {
-
-  display.setTextSize(1);
-
-  display.setCursor(0, y);
-  display.print(label);
-
-  String reading = value + " " + unit;
-
-  int x = SCREEN_WIDTH - textWidth(reading, 1);
-
-  display.setCursor(x, y);
-  display.print(reading);
-}
-
-// ---------- Summary screen ----------
-
-void drawSummary() {
-
-  drawSummaryRow("T:",    temperature, "C",   0);
-  drawSummaryRow("H:",    humidity,    "%",   11);
-  drawSummaryRow("P:",    pressure,    "hPa", 22);
-  drawSummaryRow("eCO2:", eco2,        "ppm", 33);
-  drawSummaryRow("TVOC:", tvoc,        "ppb", 44);
-}
-
-// ---------- Individual reading screens ----------
-
-void drawSingle(const String &label,
-                const String &value,
-                const String &unit) {
-
-  // Measurement name
-  drawCentered(label, 0, fitSize(label, 2));
-
-  // Large measurement value
-  int valueSize = fitSize(value, 3);
-  int valueY = 20 + (24 - 8 * valueSize) / 2;
-
-  drawCentered(value, valueY, valueSize);
-
-  // Measurement units
-  drawCentered(unit, 47, 1);
-}
-
-// ---------- Screen selection ----------
-
-void drawScreen() {
-
-  display.clearDisplay();
-
-  switch (currentScreen) {
-
-    case 0:
-      drawSummary();
-      break;
-
-    case 1:
-      drawSingle("Temperature", temperature, "C");
-      break;
-
-    case 2:
-      drawSingle("Humidity", humidity, "%");
-      break;
-
-    case 3:
-      drawSingle("Pressure", pressure, "hPa");
-      break;
-
-    case 4:
-      drawSingle("eCO2", eco2, "ppm");
-      break;
-
-    case 5:
-      drawSingle("TVOC", tvoc, "ppb");
-      break;
-  }
-
-  // Display page dots on every screen
-  drawPageDots();
-
-  display.display();
-}
-
-// ---------- HTTP ----------
-
-String httpGETRequest(const char* serverName) {
-
-  WiFiClient client;
-  HTTPClient http;
-
-  http.begin(client, serverName);
-  http.setConnectTimeout(1000);
-  http.setTimeout(1000);
-
-  int httpResponseCode = http.GET();
-
-  String payload = "--";
-
-  if (httpResponseCode == 200) {
-
-    Serial.print("HTTP Response code: ");
-    Serial.println(httpResponseCode);
-
-    payload = http.getString();
-    payload.trim();
-
-    if (payload.length() == 0) {
-      payload = "--";
-    }
-
-  } else {
-
-    Serial.print("HTTP Error code: ");
-    Serial.println(httpResponseCode);
-  }
-
-  http.end();
-
-  return payload;
 }
