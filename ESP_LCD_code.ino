@@ -1,3 +1,6 @@
+
+#include <Arduino.h>
+
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <Wire.h>
@@ -7,23 +10,24 @@
 
 //#include "game.h"
 
-// WiFi credentials (must match the other ESP32)
+// WiFi credentials
 const char* ssid = "ESP32-Access-Point";
 const char* password = "123456789";
 
-// IP addresses of the other ESP32 (access point)
+// Sensor server endpoints
 const char* serverNameTemp = "http://192.168.4.1/temperature";
 const char* serverNameHumi = "http://192.168.4.1/humidity";
 const char* serverNamePres = "http://192.168.4.1/pressure";
+const char* serverNameCO2  = "http://192.168.4.1/eco2";
+const char* serverNameTVOC = "http://192.168.4.1/tvoc";
 
 // XIAO ESP32C3 I2C pins
 #define SDA_PIN 6
 #define SCL_PIN 7
 
-// Button pins -- change these to the GPIOs you actually used.
-// Avoid GPIO2, GPIO8 and GPIO9: they are boot strapping pins on the C3.
-#define BTN_UP_PIN   4   // D1 (top button)
-#define BTN_DOWN_PIN 5   // D2 (bottom button)
+// Button pins
+#define BTN_UP_PIN   4
+#define BTN_DOWN_PIN 5
 
 // OLED display dimensions
 #define SCREEN_WIDTH 128
@@ -34,7 +38,6 @@ const char* serverNamePres = "http://192.168.4.1/pressure";
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 // ---------- Buttons ----------
-// Wired GPIO -> button -> GND with INPUT_PULLUP, so LOW = pressed.
 
 const unsigned long DEBOUNCE_MS   = 30;
 const unsigned long LONG_PRESS_MS = 1000;
@@ -43,11 +46,11 @@ enum ButtonEvent { BTN_NONE, BTN_SHORT, BTN_LONG };
 
 struct Button {
   uint8_t pin;
-  bool stableState;        // debounced state (LOW = pressed)
-  bool lastReading;        // raw reading from last poll
+  bool stableState;
+  bool lastReading;
   unsigned long lastChange;
   unsigned long pressStart;
-  bool longFired;          // long press already reported for this press
+  bool longFired;
 };
 
 void initButton(Button &b, uint8_t pin) {
@@ -56,11 +59,9 @@ void initButton(Button &b, uint8_t pin) {
   b.stableState = b.lastReading = digitalRead(pin);
   b.lastChange = millis();
   b.pressStart = millis();
-  b.longFired = (b.stableState == LOW);  // ignore a button held at boot
+  b.longFired = (b.stableState == LOW);
 }
 
-// Call every loop. Returns BTN_SHORT on release after a short press,
-// or BTN_LONG once, as soon as the button has been held LONG_PRESS_MS.
 ButtonEvent updateButton(Button &b) {
   unsigned long now = millis();
   bool reading = digitalRead(b.pin);
@@ -70,18 +71,22 @@ ButtonEvent updateButton(Button &b) {
     b.lastChange = now;
   }
 
-  if (now - b.lastChange >= DEBOUNCE_MS && reading != b.stableState) {
+  if (now - b.lastChange >= DEBOUNCE_MS &&
+      reading != b.stableState) {
+
     b.stableState = reading;
-    if (reading == LOW) {               // just pressed
+
+    if (reading == LOW) {
       b.pressStart = now;
       b.longFired = false;
-    } else if (!b.longFired) {          // released after a short press
+    } else if (!b.longFired) {
       return BTN_SHORT;
     }
   }
 
   if (b.stableState == LOW && !b.longFired &&
       now - b.pressStart >= LONG_PRESS_MS) {
+
     b.longFired = true;
     return BTN_LONG;
   }
@@ -93,20 +98,30 @@ ButtonEvent updateButton(Button &b) {
 Button btnUp;
 Button btnDown;
 
-// Screens: 0 = summary, 1 = temperature, 2 = humidity, 3 = pressure
-const int NUM_SCREENS = 4;
+// Screens:
+// 0 = Summary
+// 1 = Temperature
+// 2 = Humidity
+// 3 = Pressure
+// 4 = eCO2
+// 5 = TVOC
+
+const int NUM_SCREENS = 6;
 int currentScreen = 0;
 
 // Sensor readings
 String temperature = "--";
 String humidity = "--";
 String pressure = "--";
+String eco2 = "--";
+String tvoc = "--";
 
 // Timing
 unsigned long previousMillis = 0;
-const long interval = 5000;
-bool fetchNow = true;  // fetch immediately on startup
+const unsigned long interval = 5000;
+bool fetchNow = true;
 
+// Function declarations
 String httpGETRequest(const char* serverName);
 void drawScreen();
 
@@ -123,6 +138,7 @@ void setup() {
   // Initialize OLED
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println("SSD1306 allocation failed");
+
     while (1) {
       delay(1000);
     }
@@ -156,40 +172,63 @@ void setup() {
 }
 
 void loop() {
-  // ---- Buttons (polled every loop) ----
+
+  // ---------- Button navigation ----------
+
   ButtonEvent upEvent = updateButton(btnUp);
   ButtonEvent downEvent = updateButton(btnDown);
 
   if (upEvent == BTN_SHORT) {
-    currentScreen = (currentScreen + NUM_SCREENS - 1) % NUM_SCREENS;  // up
+    currentScreen =
+      (currentScreen + NUM_SCREENS - 1) % NUM_SCREENS;
+
     drawScreen();
   }
 
   if (downEvent == BTN_SHORT) {
-    currentScreen = (currentScreen + 1) % NUM_SCREENS;                // down
+    currentScreen =
+      (currentScreen + 1) % NUM_SCREENS;
+
     drawScreen();
+
   } else if (downEvent == BTN_LONG) {
- //   runGame(display, BTN_UP_PIN, BTN_DOWN_PIN);  // blocks until the game returns
-   // fetchNow = true;                             // refresh data when we come back
-  //  drawScreen();
+
+    // Reserved for game functionality
+    // runGame(display, BTN_UP_PIN, BTN_DOWN_PIN);
+    // fetchNow = true;
+    // drawScreen();
   }
 
-  // ---- Sensor fetch every 'interval' ms ----
+  // ---------- Fetch sensor readings ----------
+
   unsigned long currentMillis = millis();
+
   if (fetchNow || currentMillis - previousMillis >= interval) {
+
     previousMillis = currentMillis;
     fetchNow = false;
 
     if (WiFi.status() == WL_CONNECTED) {
+
+      // BME280 readings
       temperature = httpGETRequest(serverNameTemp);
       humidity = httpGETRequest(serverNameHumi);
       pressure = httpGETRequest(serverNamePres);
 
-      Serial.println("Temperature: " + temperature +
-                     " *C - Humidity: " + humidity +
-                     " % - Pressure: " + pressure + " hPa");
+      // CCS811 readings
+      eco2 = httpGETRequest(serverNameCO2);
+      tvoc = httpGETRequest(serverNameTVOC);
+
+      // Serial debugging
+      Serial.println("----------------------------");
+      Serial.println("Temperature: " + temperature + " C");
+      Serial.println("Humidity:    " + humidity + " %");
+      Serial.println("Pressure:    " + pressure + " hPa");
+      Serial.println("eCO2:        " + eco2 + " ppm");
+      Serial.println("TVOC:        " + tvoc + " ppb");
 
       drawScreen();
+
     } else {
       Serial.println("WiFi Disconnected");
     }
@@ -198,84 +237,140 @@ void loop() {
 
 // ---------- Drawing helpers ----------
 
-// Default font is 6 px wide per character at size 1
+// Default font is 6 pixels wide per character
 int textWidth(const String &text, int size) {
   return text.length() * 6 * size;
 }
 
-// Largest text size (<= maxSize) that fits the screen width
+// Largest text size that fits the screen width
 int fitSize(const String &text, int maxSize) {
   for (int s = maxSize; s > 1; s--) {
-    if (textWidth(text, s) <= SCREEN_WIDTH) return s;
+    if (textWidth(text, s) <= SCREEN_WIDTH) {
+      return s;
+    }
   }
+
   return 1;
 }
 
+// Draw centered text
 void drawCentered(const String &text, int y, int size) {
+
   display.setTextSize(size);
+
   int x = (SCREEN_WIDTH - textWidth(text, size)) / 2;
-  if (x < 0) x = 0;
+
+  if (x < 0) {
+    x = 0;
+  }
+
   display.setCursor(x, y);
   display.print(text);
 }
 
-// Small dots at the bottom showing which screen you're on
+// Page indicator dots
 void drawPageDots() {
+
   int spacing = 8;
-  int startX = (SCREEN_WIDTH - (NUM_SCREENS - 1) * spacing) / 2;
+  int startX =
+    (SCREEN_WIDTH - (NUM_SCREENS - 1) * spacing) / 2;
+
   for (int i = 0; i < NUM_SCREENS; i++) {
+
     int x = startX + i * spacing;
-    if (i == currentScreen) display.fillCircle(x, 61, 2, SSD1306_WHITE);
-    else                    display.drawCircle(x, 61, 2, SSD1306_WHITE);
+
+    if (i == currentScreen) {
+      display.fillCircle(x, 61, 2, SSD1306_WHITE);
+    } else {
+      display.drawCircle(x, 61, 2, SSD1306_WHITE);
+    }
   }
 }
 
-void drawSummary() {
-  display.setTextSize(2);
-
-  display.setCursor(0, 0);
-  display.print("T: ");
-  display.print(temperature);
-  display.print(" C");
-
-  display.setCursor(0, 22);
-  display.print("H: ");
-  display.print(humidity);
-  display.print(" %");
-
-  display.setCursor(0, 44);   // was y=50, which clipped the bottom of the text
-  display.print("P:");
-  display.print(pressure);
+// Draw a summary row with a right-aligned value
+void drawSummaryRow(const String &label,
+                    const String &value,
+                    const String &unit,
+                    int y) {
 
   display.setTextSize(1);
-  display.setCursor(110, 52);
-  display.print("hPa");
+
+  display.setCursor(0, y);
+  display.print(label);
+
+  String reading = value + " " + unit;
+
+  int x = SCREEN_WIDTH - textWidth(reading, 1);
+
+  display.setCursor(x, y);
+  display.print(reading);
 }
 
-void drawSingle(const String &label, const String &value, const String &unit) {
-  // Name of the reading (size 2 if it fits, otherwise size 1)
+// ---------- Summary screen ----------
+
+void drawSummary() {
+
+  drawSummaryRow("T:",    temperature, "C",   0);
+  drawSummaryRow("H:",    humidity,    "%",   11);
+  drawSummaryRow("P:",    pressure,    "hPa", 22);
+  drawSummaryRow("eCO2:", eco2,        "ppm", 33);
+  drawSummaryRow("TVOC:", tvoc,        "ppb", 44);
+}
+
+// ---------- Individual reading screens ----------
+
+void drawSingle(const String &label,
+                const String &value,
+                const String &unit) {
+
+  // Measurement name
   drawCentered(label, 0, fitSize(label, 2));
 
-  // Value as large as will fit, vertically centered in a 24 px band
+  // Large measurement value
   int valueSize = fitSize(value, 3);
   int valueY = 20 + (24 - 8 * valueSize) / 2;
+
   drawCentered(value, valueY, valueSize);
 
-  // Unit
+  // Measurement units
   drawCentered(unit, 47, 1);
-
-  drawPageDots();
 }
 
+// ---------- Screen selection ----------
+
 void drawScreen() {
+
   display.clearDisplay();
 
   switch (currentScreen) {
-    case 0: drawSummary(); break;
-    case 1: drawSingle("Temperature", temperature, "C");   break;
-    case 2: drawSingle("Humidity",    humidity,    "%");   break;
-    case 3: drawSingle("Pressure",    pressure,    "hPa"); break;
+
+    case 0:
+      drawSummary();
+      break;
+
+    case 1:
+      drawSingle("Temperature", temperature, "C");
+      break;
+
+    case 2:
+      drawSingle("Humidity", humidity, "%");
+      break;
+
+    case 3:
+      drawSingle("Pressure", pressure, "hPa");
+      break;
+
+    case 4:
+      drawSingle("eCO2", eco2, "ppm");
+      break;
+
+    case 5:
+      drawSingle("TVOC", tvoc, "ppb");
+      break;
   }
+
+  // Display page dots on every screen
+  drawPageDots();
 
   display.display();
 }
@@ -283,24 +378,33 @@ void drawScreen() {
 // ---------- HTTP ----------
 
 String httpGETRequest(const char* serverName) {
+
   WiFiClient client;
   HTTPClient http;
 
   http.begin(client, serverName);
-  http.setConnectTimeout(1000);  // keep the loop (and buttons) responsive
-  http.setTimeout(1000);         // if the other ESP32 stops answering
+  http.setConnectTimeout(1000);
+  http.setTimeout(1000);
 
   int httpResponseCode = http.GET();
 
   String payload = "--";
 
-  if (httpResponseCode > 0) {
+  if (httpResponseCode == 200) {
+
     Serial.print("HTTP Response code: ");
     Serial.println(httpResponseCode);
+
     payload = http.getString();
     payload.trim();
+
+    if (payload.length() == 0) {
+      payload = "--";
+    }
+
   } else {
-    Serial.print("Error code: ");
+
+    Serial.print("HTTP Error code: ");
     Serial.println(httpResponseCode);
   }
 
