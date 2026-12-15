@@ -16,12 +16,13 @@
 const char* ssid = "ESP32-Access-Point";
 const char* password = "123456789";
 // Fill these in locally. Use a 2.4 GHz network.
-const char* homeSSID = "wustl-guest-2.0";
+const char* homeSSID = "wustl-2.0";
 const char* homePassword = nullptr;
 const char* TIME_ZONE = "CST6CDT,M3.2.0,M11.1.0";
 const char* WEATHER_URL = "https://api.open-meteo.com/v1/forecast?latitude=38.6270&longitude=-90.1994&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=America%2FChicago&forecast_days=1";
 const unsigned long WEATHER_INTERVAL = 15UL * 60 * 1000;
-const unsigned long RETRY_INTERVAL = 30000;
+const unsigned long RETRY_INTERVAL = 120000;
+const unsigned long WIFI_RETRY_INTERVAL = 60000;
 const unsigned long WEATHER_MAX_AGE = 45UL * 60 * 1000;
 
 // Trusted roots for HTTPS. Update if the API changes certificate authority.
@@ -162,19 +163,23 @@ bool clockReady() { return time(nullptr) >= 1700000000; }
 bool fetchWeather() {
   if (WiFi.status() != WL_CONNECTED || !clockReady()) return false;
   WiFiClientSecure client;
-  client.setInsecure();;
+  client.setInsecure(); // Diagnostic only: restore verified TLS for production.
   client.setHandshakeTimeout(10);
   HTTPClient http;
   http.setConnectTimeout(5000);
   http.setTimeout(5000);
   if (!http.begin(client, WEATHER_URL)) return false;
+  Serial.printf("[Weather] Looking for online weather; heap=%u\n", ESP.getFreeHeap());
   int status = http.GET();
+  Serial.printf("[Weather] HTTP status=%d\n", status);
   if (status != 200) {
-    Serial.printf("Weather HTTP error: %d\n", status);
+    Serial.printf("Weather HTTP error: %d (%s)\n", status, HTTPClient::errorToString(status).c_str());
     http.end(); return false;
   }
   JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, http.getString());
+  String payload = http.getString();
+  Serial.println(payload);
+  DeserializationError error = deserializeJson(doc, payload);
   http.end();
   if (error) { Serial.println(error.c_str()); return false; }
   WeatherData next = {};
@@ -186,7 +191,7 @@ bool fetchWeather() {
   next.low = doc["daily"]["temperature_2m_min"][0] | NAN;
   next.rain = doc["daily"]["precipitation_probability_max"][0] | NAN;
   if (!isfinite(next.temp) || !isfinite(next.feels) || !isfinite(next.wind) ||
-      !isfinite(next.high) || !isfinite(next.low) || !isfinite(next.rain) || next.code < 0) return false;
+      !isfinite(next.high) || !isfinite(next.low) || !isfinite(next.rain) || next.code < 0) { Serial.println("[Weather] Invalid fields"); return false; }
   next.valid = true;
   next.updated = millis();
   portENTER_CRITICAL(&weatherMux);
@@ -204,20 +209,58 @@ void internetTask(void*) {
     unsigned long now = millis();
     if (connected && !wasConnected) {
       Serial.print("Home WiFi IP: "); Serial.println(WiFi.localIP());
+      Serial.println("[Time] Starting NTP");
       configTzTime(TIME_ZONE, "pool.ntp.org", "time.nist.gov");
       attempted = false;
     }
-    if (!connected && now - lastReconnect >= RETRY_INTERVAL) {
+    if (!connected && now - lastReconnect >= WIFI_RETRY_INTERVAL) {
       lastReconnect = now;
+      Serial.println("[WiFi] Retrying guest connection");
       WiFi.reconnect();
     }
     if (connected && clockReady() && (!attempted || now - lastAttempt >= (lastSuccess ? WEATHER_INTERVAL : RETRY_INTERVAL))) {
       attempted = true;
       lastSuccess = fetchWeather();
       lastAttempt = millis();
+      Serial.printf("[Weather] %s; heap=%u\n", lastSuccess ? "Next update in 15 min" : "Retry in 120 s", ESP.getFreeHeap());
     }
     wasConnected = connected;
     vTaskDelay(pdMS_TO_TICKS(500));
+  }
+}
+
+// Snapshot all readings together; null means the sensor is unavailable.
+String sensorsJson() {
+  float t, h, p;
+  uint16_t c, v;
+  bool ready;
+  portENTER_CRITICAL(&sensorMux);
+  t = temperature; h = humidity; p = pressure;
+  c = eco2; v = tvoc; ready = airQualityReady;
+  portEXIT_CRITICAL(&sensorMux);
+  JsonDocument doc;
+  doc["temperature"] = nullptr;
+  doc["humidity"] = nullptr;
+  doc["pressure"] = nullptr;
+  doc["eco2"] = nullptr;
+  doc["tvoc"] = nullptr;
+  if (isfinite(t)) doc["temperature"] = t;
+  if (isfinite(h)) doc["humidity"] = h;
+  if (isfinite(p)) doc["pressure"] = p;
+  if (ready) { doc["eco2"] = c; doc["tvoc"] = v; }
+  String output;
+  serializeJson(doc, output);
+  return output;
+}
+
+void printNetworkStatus() {
+  Serial.printf("[Network] AP clients=%u channel=%d STA status=%d heap=%u minHeap=%u\n",
+    WiFi.softAPgetStationNum(), WiFi.channel(), WiFi.status(), ESP.getFreeHeap(), ESP.getMinFreeHeap());
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[Network] Guest RSSI=%d dBm\n", WiFi.RSSI());
+    IPAddress ip = WiFi.localIP(), mask = WiFi.subnetMask(), ap = WiFi.softAPIP();
+    if ((uint32_t(ip) & uint32_t(mask)) == (uint32_t(ap) & uint32_t(mask)))
+      Serial.println("[Network] WARNING: guest and AP subnets overlap");
   }
 }
 
@@ -265,10 +308,23 @@ void setup() {
   if (ccsInitialized) ccs.setDriveMode(CCS811_DRIVE_MODE_1SEC);
   Serial.println(ccsInitialized ? "CCS811 initialized!" : "Could not find CCS811!");
   updateSensors();
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(false);
+  if (!homePassword || !*homePassword) WiFi.setMinSecurity(WIFI_AUTH_OPEN);
+  Serial.printf("[WiFi] Connecting to %s\n", homeSSID);
+  WiFi.begin(homeSSID, homePassword);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 15000UL) delay(100);
+  int channel = WiFi.status() == WL_CONNECTED ? WiFi.channel() : 1;
+  Serial.printf("[WiFi] Initial status=%d; AP channel=%d\n", WiFi.status(), channel);
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAPConfig(IPAddress(192,168,4,1), IPAddress(192,168,4,1), IPAddress(255,255,255,0));
-  if (!WiFi.softAP(ssid, password)) Serial.println("AP startup failed!");
+  WiFi.setSleep(false);
+  if (!WiFi.softAPConfig(IPAddress(192,168,4,1), IPAddress(192,168,4,1), IPAddress(255,255,255,0)))
+    Serial.println("[WiFi] AP configuration failed!");
+  if (!WiFi.softAP(ssid, password, channel)) Serial.println("AP startup failed!");
   Serial.print("AP IP address: "); Serial.println(WiFi.softAPIP());
+  server.on("/sensors", HTTP_GET, [](AsyncWebServerRequest* r){ r->send(200,"application/json",sensorsJson()); });
   server.on("/temperature", HTTP_GET, [](AsyncWebServerRequest* r){ r->send(200,"text/plain",readClimate(0)); });
   server.on("/humidity", HTTP_GET, [](AsyncWebServerRequest* r){ r->send(200,"text/plain",readClimate(1)); });
   server.on("/pressure", HTTP_GET, [](AsyncWebServerRequest* r){ r->send(200,"text/plain",readClimate(2)); });
@@ -278,8 +334,6 @@ void setup() {
   server.on("/time", HTTP_GET, [](AsyncWebServerRequest* r){ r->send(200,"application/json",timeJson()); });
   server.begin();
   Serial.println("Web server started!");
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(homeSSID, homePassword);
   if (xTaskCreate(internetTask, "Internet", 12288, nullptr, 1, nullptr) != pdPASS)
     Serial.println("Could not start internet task!");
 }
@@ -289,5 +343,7 @@ void loop() {
     previousMillis = now;
     updateSensors();
   }
+  static unsigned long lastDiag = 0;
+  if (now - lastDiag >= 5000UL) { lastDiag = now; printNetworkStatus(); }
   delay(10);
 }
