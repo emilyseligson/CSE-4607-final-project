@@ -8,6 +8,9 @@
 #include <time.h>
 #include <Wire.h>
 #include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -16,7 +19,7 @@
 //  XIAO ESP32C3 sensor display + "Square Run" game
 //
 //  Button (one):
-//    short press  -> switch screen (cycle eight screens)
+//    short press  -> switch screen (cycle six screens)
 //    hold 3 s     -> open the game
 //
 //  In the game:
@@ -29,11 +32,7 @@ const char* ssid = "ESP32-Access-Point";
 const char* password = "123456789";
 
 // Sensor server endpoints
-const char* serverNameTemp = "http://192.168.4.1/temperature";
-const char* serverNameHumi = "http://192.168.4.1/humidity";
-const char* serverNamePres = "http://192.168.4.1/pressure";
-const char* serverNameCO2  = "http://192.168.4.1/eco2";
-const char* serverNameTVOC = "http://192.168.4.1/tvoc";
+const char* serverNameSensors = "http://192.168.4.1/sensors";
 const char* serverNameWeather = "http://192.168.4.1/weather";
 const char* serverNameTime = "http://192.168.4.1/time";
 
@@ -131,31 +130,47 @@ const int NUM_SCREENS = 6;
 int currentScreen = 0;
 
 // Readings, already formatted for the screen
-String temperatureF = "--";
-String humidity = "--";
-String pressure = "--";
-String eco2 = "--";
-String tvoc = "--";
-String dewPointF = "--";
-String heatIndexF = "--";
-unsigned long lastGoodFetch = 0;
-bool hasGoodFetch = false;
-int validReadings = 0;
-String outsideTemp = "--", outsideFeels = "--", outsideCondition = "Unavailable";
-String dailyHigh = "--", dailyLow = "--", rainChance = "--", windSpeed = "--";
-unsigned long weatherLastFetch = 0;
-bool onlineFetchStarted = false;
+struct Readings {
+  String temperatureF = "--", humidity = "--", pressure = "--", eco2 = "--", tvoc = "--";
+  String dewPointF = "--", heatIndexF = "--";
+  unsigned long lastGoodFetch = 0;
+  bool hasGoodFetch = false;
+  int validReadings = 0;
+  bool localFailed = true;
+  bool weatherFailed = true;
+  unsigned long lastWeather = 0;
+  String outsideTemp = "--", outsideFeels = "--", outsideCondition = "Unavailable";
+  String dailyHigh = "--", dailyLow = "--", rainChance = "--", windSpeed = "--";
+  bool clockReady = false;
+  time_t clockEpoch = 0;
+  long clockOffset = 0;
+  unsigned long clockSyncMillis = 0;
+};
+// Only the UI task accesses uiData; only the network task accesses netData.
+Readings uiData, netData, sharedData;
+SemaphoreHandle_t dataMutex = nullptr;
+uint32_t sharedVersion = 0, uiVersion = 0;
 const unsigned long ONLINE_INTERVAL = 60000;
-bool clockReady = false;
-time_t clockEpoch = 0;
-long clockOffset = 0;
-unsigned long clockSyncMillis = 0;
+const unsigned long interval = 5000;
 unsigned long lastClockDraw = 0;
 
-// Timing
-unsigned long previousMillis = 0;
-const unsigned long interval = 5000;
-bool fetchNow = true;
+void publishReadings() {
+  xSemaphoreTake(dataMutex, portMAX_DELAY);
+  sharedData = netData;
+  ++sharedVersion;
+  xSemaphoreGive(dataMutex);
+}
+
+bool consumeReadings() {
+  if (!dataMutex || xSemaphoreTake(dataMutex, 0) != pdTRUE) return false;
+  bool changed = sharedVersion != uiVersion;
+  if (changed) {
+    uiData = sharedData;
+    uiVersion = sharedVersion;
+  }
+  xSemaphoreGive(dataMutex);
+  return changed;
+}
 
 // Default font is 6 px wide per character at size 1
 int textWidth(const String &text, int size) {
@@ -210,17 +225,17 @@ void drawBME280Screen() {
   display.setCursor(0, 20);
   display.print("Temp:");
   display.setCursor(62, 20);
-  display.print(temperatureF + " F");
+  display.print(uiData.temperatureF + " F");
 
   display.setCursor(0, 33);
   display.print("Humid:");
   display.setCursor(62, 33);
-  display.print(humidity + " %");
+  display.print(uiData.humidity + " %");
 
   display.setCursor(0, 46);
   display.print("Press:");
   display.setCursor(62, 46);
-  display.print(pressure + " hPa");
+  display.print(uiData.pressure + " hPa");
 }
 
 void drawAirQualityScreen() {
@@ -228,8 +243,8 @@ void drawAirQualityScreen() {
   drawCentered("Air Quality", 4, 1);
 
   // Blue section
-  drawRow("eCO2", eco2, "ppm", 19);
-  drawRow("TVOC", tvoc, "ppb", 39);
+  drawRow("eCO2", uiData.eco2, "ppm", 19);
+  drawRow("TVOC", uiData.tvoc, "ppb", 39);
 }
 
 void drawDiagnosticsScreen() {
@@ -237,7 +252,7 @@ void drawDiagnosticsScreen() {
   bool connected = WiFi.status() == WL_CONNECTED;
   unsigned long minutes = millis() / 60000UL;
   String uptime = String(minutes / 60) + "h " + String(minutes % 60) + "m";
-  String age = hasGoodFetch ? String((millis() - lastGoodFetch) / 1000UL) + "s" : "--";
+  String age = uiData.hasGoodFetch ? String((millis() - uiData.lastGoodFetch) / 1000UL) + "s" : "--";
   display.setTextSize(1);
   display.setCursor(0, 17);
   display.print(connected ? String("WiFi: ") + String(WiFi.RSSI()) + " dBm" : String("WiFi: Offline"));
@@ -246,35 +261,35 @@ void drawDiagnosticsScreen() {
   display.setCursor(0, 33);
   display.print("Uptime: " + uptime);
   display.setCursor(0, 41);
-  display.print("Data age: " + age);
+  display.print("Age: " + age + (uiData.localFailed ? " !" : ""));
   display.setCursor(0, 49);
-  display.print("Readings: " + String(connected ? validReadings : 0) + "/5");
+  display.print("Readings: " + String(uiData.validReadings) + "/5");
 }
 
 void drawOutsideScreen() {
   drawCentered("Outside Weather", 4, 1);
-  drawCentered(outsideTemp == "--" ? "--" : outsideTemp + " F", 17, 2);
-  drawCentered(outsideCondition.substring(0, 21), 35, 1);
-  drawCentered("Feels: " + outsideFeels + " F", 46, 1);
+  drawCentered(uiData.outsideTemp == "--" ? "--" : uiData.outsideTemp + " F", 17, 2);
+  drawCentered(uiData.outsideCondition.substring(0, 21), 35, 1);
+  drawCentered("Feels: " + uiData.outsideFeels + " F", 46, 1);
 }
 
 void drawForecastScreen() {
   drawCentered("Today's Forecast", 4, 1);
   display.setTextSize(1);
-  display.setCursor(0, 17); display.print("High: " + dailyHigh + " F");
-  display.setCursor(0, 27); display.print("Low:  " + dailyLow + " F");
-  display.setCursor(0, 37); display.print("Precip: " + rainChance + "%");
-  display.setCursor(0, 47); display.print("Wind: " + windSpeed + " mph");
+  display.setCursor(0, 17); display.print("High: " + uiData.dailyHigh + " F");
+  display.setCursor(0, 27); display.print("Low:  " + uiData.dailyLow + " F");
+  display.setCursor(0, 37); display.print("Precip: " + uiData.rainChance + "%");
+  display.setCursor(0, 47); display.print("Wind: " + uiData.windSpeed + " mph");
 }
 
 void drawClockScreen() {
   drawCentered("Clock / Date", 4, 1);
-  if (!clockReady || millis() - clockSyncMillis > 86400000UL) {
+  if (!uiData.clockReady || millis() - uiData.clockSyncMillis > 86400000UL) {
     drawCentered("Waiting for time", 25, 1);
     drawCentered("Sensor internet", 43, 1);
     return;
   }
-  time_t local = clockEpoch + clockOffset + (millis() - clockSyncMillis) / 1000UL;
+  time_t local = uiData.clockEpoch + uiData.clockOffset + (millis() - uiData.clockSyncMillis) / 1000UL;
   struct tm tmLocal;
   if (!gmtime_r(&local, &tmLocal)) return;
   char clockText[16], dayText[16], dateText[20];
@@ -295,6 +310,13 @@ void drawScreen() {
     case 3: drawForecastScreen(); break;
     case 4: drawClockScreen(); break;
     case 5: drawDiagnosticsScreen(); break;
+  }
+  bool localStale = uiData.localFailed || !uiData.hasGoodFetch || millis() - uiData.lastGoodFetch > 15000UL;
+  bool weatherStale = uiData.weatherFailed || millis() - uiData.lastWeather > 180000UL;
+  if ((currentScreen <= 1 && localStale) || ((currentScreen == 2 || currentScreen == 3) && weatherStale)) {
+    display.setTextSize(1);
+    display.setCursor(122, 0);
+    display.print("!");
   }
   drawPageDots();
   display.display();
@@ -319,7 +341,7 @@ String celsiusToF(const String &raw) {
 }
 
 void updateDerivedReadings(const String &rawTemp, const String &rawHumidity) {
-  dewPointF = heatIndexF = "--";
+  netData.dewPointF = netData.heatIndexF = "--";
   float t, rh;
   if (!parseReading(rawTemp, t) || !parseReading(rawHumidity, rh) ||
       rh < 0 || rh > 100 || t < -40 || t > 85) return;
@@ -328,7 +350,7 @@ void updateDerivedReadings(const String &rawTemp, const String &rawHumidity) {
   if (rh > 0) {
     float gamma = logf(rh / 100.0f) + 17.62f * t / (243.12f + t);
     float dewC = 243.12f * gamma / (17.62f - gamma);
-    if (isfinite(dewC)) dewPointF = String(dewC * 1.8f + 32.0f, 1);
+    if (isfinite(dewC)) netData.dewPointF = String(dewC * 1.8f + 32.0f, 1);
   }
 
   // NOAA/NWS heat index: simple estimate first, then Rothfusz
@@ -349,7 +371,7 @@ void updateDerivedReadings(const String &rawTemp, const String &rawHumidity) {
     // In cool conditions, show actual temperature, not a cold-weather index.
     hi = f;
   }
-  if (isfinite(hi)) heatIndexF = String(hi, 1);
+  if (isfinite(hi)) netData.heatIndexF = String(hi, 1);
 }
 
 
@@ -361,9 +383,12 @@ String httpGETRequest(const char* serverName) {
   WiFiClient client;
   HTTPClient http;
 
-  http.begin(client, serverName);
-  http.setConnectTimeout(1000);
-  http.setTimeout(1000);
+  if (!http.begin(client, serverName)) {
+    Serial.printf("HTTP begin failed: %s\n", serverName);
+    return "--";
+  }
+  http.setConnectTimeout(3000);
+  http.setTimeout(3000);
 
   int httpResponseCode = http.GET();
   String payload = "--";
@@ -373,8 +398,8 @@ String httpGETRequest(const char* serverName) {
     payload.trim();
     if (payload.length() == 0) payload = "--";
   } else {
-    Serial.print("HTTP Error code: ");
-    Serial.println(httpResponseCode);
+    Serial.printf("HTTP %s: %d (%s)\n", serverName, httpResponseCode,
+                  HTTPClient::errorToString(httpResponseCode).c_str());
   }
 
   http.end();
@@ -393,16 +418,17 @@ void fetchOnlineData() {
   JsonDocument weather;
   String raw = httpGETRequest(serverNameWeather);
   if (!deserializeJson(weather, raw) && weather["valid"].as<bool>()) {
-    outsideTemp = weatherNumber(weather["temperature_f"]);
-    outsideFeels = weatherNumber(weather["feels_like_f"]);
-    outsideCondition = weather["condition"] | "Unknown";
-    dailyHigh = weatherNumber(weather["high_f"]);
-    dailyLow = weatherNumber(weather["low_f"]);
-    rainChance = weatherNumber(weather["precip_probability"]);
-    windSpeed = weatherNumber(weather["wind_mph"]);
+    netData.outsideTemp = weatherNumber(weather["temperature_f"]);
+    netData.outsideFeels = weatherNumber(weather["feels_like_f"]);
+    netData.outsideCondition = weather["condition"] | "Unknown";
+    netData.dailyHigh = weatherNumber(weather["high_f"]);
+    netData.dailyLow = weatherNumber(weather["low_f"]);
+    netData.rainChance = weatherNumber(weather["precip_probability"]);
+    netData.windSpeed = weatherNumber(weather["wind_mph"]);
+    netData.weatherFailed = false;
+    netData.lastWeather = millis();
   } else {
-    outsideTemp = outsideFeels = dailyHigh = dailyLow = rainChance = windSpeed = "--";
-    outsideCondition = "Unavailable";
+    netData.weatherFailed = true;
   }
   JsonDocument timeDoc;
   raw = httpGETRequest(serverNameTime);
@@ -411,41 +437,50 @@ void fetchOnlineData() {
     long epoch = timeDoc["epoch"].as<long>();
     long offset = timeDoc["utc_offset_seconds"].as<long>();
     if (epoch >= 1700000000L && offset >= -43200 && offset <= 50400) {
-      clockEpoch = epoch;
-      clockOffset = offset;
-      clockSyncMillis = millis();
-      clockReady = true;
+      netData.clockEpoch = epoch;
+      netData.clockOffset = offset;
+      netData.clockSyncMillis = millis();
+      netData.clockReady = true;
     }
   }
 }
 
 void fetchReadings() {
-  // BME280
-  String rawTemp = httpGETRequest(serverNameTemp);
-  String rawHumidity = httpGETRequest(serverNameHumi);
-  temperatureF = celsiusToF(rawTemp);
-  humidity = formatNumber(rawHumidity, 1);
-  updateDerivedReadings(rawTemp, rawHumidity);
-  pressure     = formatNumber(httpGETRequest(serverNamePres), 1);
-
-  // CCS811
-  eco2 = formatNumber(httpGETRequest(serverNameCO2), 0);
-  tvoc = formatNumber(httpGETRequest(serverNameTVOC), 0);
-
-  validReadings = (temperatureF != "--") + (humidity != "--") +
-                  (pressure != "--") + (eco2 != "--") + (tvoc != "--");
-  if (validReadings == 5) {
-    lastGoodFetch = millis();
-    hasGoodFetch = true;
+  JsonDocument doc;
+  String raw = httpGETRequest(serverNameSensors);
+  if (deserializeJson(doc, raw) || !doc.is<JsonObject>() ||
+      !doc.containsKey("temperature") || !doc.containsKey("humidity") ||
+      !doc.containsKey("pressure") || !doc.containsKey("eco2") || !doc.containsKey("tvoc")) {
+    netData.localFailed = true;
+    Serial.println("[Sensors] Request/JSON failed; retaining cached readings");
+    return;
   }
-  Serial.println("Dew point: " + dewPointF + " F");
-  Serial.println("Heat index: " + heatIndexF + " F");
+  auto number = [](JsonVariantConst v, int decimals) -> String {
+    if (!v.is<float>()) return "--";
+    float n = v.as<float>();
+    return isfinite(n) ? String(n, decimals) : "--";
+  };
+  String rawTemp = number(doc["temperature"], 3);
+  String rawHumidity = number(doc["humidity"], 3);
+  netData.temperatureF = celsiusToF(rawTemp);
+  netData.humidity = formatNumber(rawHumidity, 1);
+  netData.pressure = number(doc["pressure"], 1);
+  netData.eco2 = number(doc["eco2"], 0);
+  netData.tvoc = number(doc["tvoc"], 0);
+  updateDerivedReadings(rawTemp, rawHumidity);
+  netData.validReadings = (netData.temperatureF != "--") + (netData.humidity != "--") +
+      (netData.pressure != "--") + (netData.eco2 != "--") + (netData.tvoc != "--");
+  netData.localFailed = false;
+  netData.lastGoodFetch = millis();
+  netData.hasGoodFetch = true;
+  Serial.println("Dew point: " + netData.dewPointF + " F");
+  Serial.println("Heat index: " + netData.heatIndexF + " F");
   Serial.println("----------------------------");
-  Serial.println("Temperature: " + temperatureF + " F");
-  Serial.println("Humidity:    " + humidity + " %");
-  Serial.println("Pressure:    " + pressure + " hPa");
-  Serial.println("eCO2:        " + eco2 + " ppm");
-  Serial.println("TVOC:        " + tvoc + " ppb");
+  Serial.println("Temperature: " + netData.temperatureF + " F");
+  Serial.println("Humidity:    " + netData.humidity + " %");
+  Serial.println("Pressure:    " + netData.pressure + " hPa");
+  Serial.println("eCO2:        " + netData.eco2 + " ppm");
+  Serial.println("TVOC:        " + netData.tvoc + " ppb");
 }
 
 
@@ -731,86 +766,101 @@ void runGame() {
 //  setup / loop
 // =====================================================================
 
+// Network task owns all HTTP requests and reconnect attempts.
+void networkTask(void*) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(false);
+  WiFi.begin(ssid, password);
+  Serial.println("[WiFi] Connecting to sensor AP...");
+  bool wasConnected = false, onlineStarted = false;
+  unsigned long lastLocal = 0, lastOnline = 0, lastReconnect = millis();
+  bool firstLocal = true;
+  for (;;) {
+    unsigned long now = millis();
+    bool connected = WiFi.status() == WL_CONNECTED;
+    if (connected) {
+      if (!wasConnected) {
+        Serial.print("[WiFi] Connected: "); Serial.println(WiFi.localIP());
+        firstLocal = true;
+        onlineStarted = false;
+      }
+      if (firstLocal || now - lastLocal >= interval) {
+        firstLocal = false;
+        fetchReadings();
+        lastLocal = millis();
+        publishReadings();
+      }
+      if (WiFi.status() == WL_CONNECTED &&
+          (!onlineStarted || millis() - lastOnline >= ONLINE_INTERVAL)) {
+        onlineStarted = true;
+        fetchOnlineData();
+        lastOnline = millis();
+        publishReadings();
+      }
+    } else {
+      if (wasConnected || firstLocal) {
+        Serial.println("[WiFi] Offline; UI remains active.");
+        netData.localFailed = true;
+        netData.weatherFailed = true;
+        publishReadings();
+        firstLocal = false;
+      }
+      if (now - lastReconnect >= 10000UL) {
+        lastReconnect = now;
+        Serial.println("[WiFi] Reconnecting...");
+        WiFi.reconnect();
+      }
+    }
+    static unsigned long lastDiag = 0;
+    if (millis() - lastDiag >= 5000UL) {
+      lastDiag = millis();
+      Serial.printf("[Network] status=%d channel=%d RSSI=%d heap=%u minHeap=%u\n",
+        WiFi.status(), WiFi.channel(), connected ? WiFi.RSSI() : 0, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+      Serial.print("[Network] IP: "); Serial.println(WiFi.localIP());
+    }
+    wasConnected = connected;
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
-
   initButton(btn, BTN_PIN);
-
   Wire.begin(SDA_PIN, SCL_PIN);
-
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println("SSD1306 allocation failed");
     while (1) delay(1000);
   }
-
-  display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextWrap(false);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.println("Connecting WiFi...");
-  display.display();
-
-  WiFi.begin(ssid, password);
-  Serial.println("Connecting to WiFi");
-
-  WiFi.setAutoReconnect(true);
-  unsigned long connectStart = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - connectStart < 5000) {
-    delay(100);
+  drawScreen();
+  dataMutex = xSemaphoreCreateMutex();
+  if (!dataMutex) {
+    Serial.println("[Network] Could not allocate mutex");
+    return;
   }
-
-  Serial.println();
-  Serial.print("Connected! IP Address: ");
-  Serial.println(WiFi.localIP());
-
-  display.clearDisplay();
-  display.setCursor(0, 0);
-  display.println(WiFi.status() == WL_CONNECTED ? "WiFi Connected!" : "WiFi Offline");
-  display.display();
+  if (xTaskCreate(networkTask, "Network", 12288, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("[Network] Could not create task");
+  }
 }
 
 void loop() {
   ButtonEvent event = updateButton(btn);
-
+  bool redraw = consumeReadings();
   if (event == BTN_SHORT) {
     currentScreen = (currentScreen + 1) % NUM_SCREENS;
-    drawScreen();
+    redraw = true;
   } else if (event == BTN_LONG) {
     runGame();
-    fetchNow = true;
-    drawScreen();
+    consumeReadings();
+    redraw = true;
   }
-
-  unsigned long currentMillis = millis();
-
-  if (fetchNow || currentMillis - previousMillis >= interval) {
-    previousMillis = currentMillis;
-    fetchNow = false;
-
-    if (WiFi.status() == WL_CONNECTED) {
-      fetchReadings();
-      if (!onlineFetchStarted || millis() - weatherLastFetch >= ONLINE_INTERVAL) {
-        onlineFetchStarted = true;
-        weatherLastFetch = millis();
-        fetchOnlineData();
-      }
-      drawScreen();
-    } else {
-      Serial.println("WiFi Disconnected");
-      temperatureF = humidity = pressure = eco2 = tvoc = "--";
-      dewPointF = heatIndexF = "--";
-      validReadings = 0;
-      onlineFetchStarted = false;
-      outsideTemp = outsideFeels = dailyHigh = dailyLow = rainChance = windSpeed = "--";
-      outsideCondition = "WiFi offline";
-        drawScreen();
-    }
-  }
-  if (currentScreen == 4 && millis() - lastClockDraw >= 1000) {
+  if ((currentScreen >= 0) && millis() - lastClockDraw >= 1000) {
     lastClockDraw = millis();
-    drawScreen();
+    redraw = true;
   }
-
+  if (redraw) drawScreen();
+  delay(1);
 }
